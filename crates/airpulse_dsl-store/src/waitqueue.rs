@@ -122,8 +122,8 @@ impl WaitQueue {
 
     /// Pops every match whose window has closed: `upper_bound < wm`, i.e.
     /// resume **strictly** when `wm > upper` (`08` §3.2 resume loop; the
-    /// boundary `wm == upper` does *not* pop — `08` §3.1 shows it cannot
-    /// arise for suspended entries, and popping it would race the window).
+    /// boundary `wm == upper` does *not* pop: the inclusive upper endpoint
+    /// may still receive evidence. EOF uses `drain_all` instead).
     /// Matches come out smallest-`upper_bound`-first (ADR-012 resume order).
     #[must_use = "popped matches are removed from the queue and must be resumed (08 §3.2)"]
     pub fn pop_expired(&mut self, wm: EventTime) -> Vec<PendingMatch> {

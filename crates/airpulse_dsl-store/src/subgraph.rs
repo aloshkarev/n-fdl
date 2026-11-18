@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use airpulse_dsl_ir::ProvKey;
+
+use crate::EventNode;
 use airpulse_dsl_types::{
     CauseKind, Confidence, DurationMs, EventId, EventTime, EvidenceState, NodeId, ProblemKind,
     RuleId, SarifId, ScopeId, Severity,
@@ -178,6 +180,11 @@ pub struct SubGraph {
     pub ambiguities: HashMap<((CauseKind, CauseKind), ScopeId), AmbiguityNode>,
     /// Evidence edges (`04` §4).
     pub edges: Vec<EvidenceEdge>,
+    /// Immutable witnesses used by accepted inferences. Unlike the query ring,
+    /// this archive lives as long as the append-only graph, so GC cannot erase
+    /// the explanation of an emitted problem. Events are stored once per id;
+    /// non-witness inputs and deduplicated inferences do not grow the archive.
+    evidence_events: HashMap<EventId, EventNode>,
     /// Provenance dedup set (`03` §3.3; C12 "once per window").
     ///
     /// Prunable: this is only the *dedup* index — the append-only provenance
@@ -198,6 +205,20 @@ impl SubGraph {
     #[must_use]
     pub fn new() -> SubGraph {
         SubGraph::default()
+    }
+
+    /// Retains an immutable witness for an accepted inference.
+    /// The first event with an id is authoritative, as it is in evidence edges.
+    pub fn retain_evidence_event(&mut self, event: &EventNode) {
+        self.evidence_events
+            .entry(event.id)
+            .or_insert_with(|| event.clone());
+    }
+
+    /// Looks up a witness independently of the query ring's retention window.
+    #[must_use]
+    pub fn evidence_event(&self, id: EventId) -> Option<&EventNode> {
+        self.evidence_events.get(&id)
     }
 
     /// Inserts or updates a cause keyed by `(kind, target)` inside this

@@ -318,3 +318,360 @@ fn lookback_gc_keeps_pending_anchor_until_resume() {
     assert_eq!(eng.resumed(), 1);
     assert_eq!(eng.store().pending_len(s), 0);
 }
+
+#[test]
+fn rejected_correlate_is_unknown_not_absent() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 1,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_400, s)); // The only resident event is a pinned anchor.
+    eng.advance_watermark(t(11_001));
+    assert!(
+        eng.snapshot()
+            .coverage
+            .iter()
+            .any(|c| c.cap == "ring-buffer")
+    );
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "a dropped witness cannot prove absence"
+    );
+}
+
+#[test]
+fn evicted_correlate_is_unknown_not_absent() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 2,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_400, s));
+    eng.ingest(EventNode::new(
+        EventId::new(3),
+        EventType::new("icmp.echo"),
+        t(10_500),
+        s,
+        vec![],
+        EventProvenance::default(),
+    )); // Evicts PTB, not the pinned anchor.
+    eng.advance_watermark(t(11_001));
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "an evicted witness cannot prove absence"
+    );
+}
+
+#[test]
+fn retained_witness_is_present_despite_partial_window() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 2,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(EventNode::new(
+        EventId::new(2),
+        EventType::new("icmp.echo"),
+        t(10_100),
+        s,
+        vec![],
+        EventProvenance::default(),
+    ));
+    eng.ingest(ptb(3, 10_400, s)); // Evicts the unrelated event.
+    eng.advance_watermark(t(11_001));
+    let snap = eng.snapshot();
+    assert!(snap.coverage.iter().any(|c| c.cap == "ring-buffer"));
+    assert_eq!(snap.causes.len(), 1);
+    assert_eq!(snap.causes[0].confidence.value(), 85);
+    assert_eq!(snap.problems.len(), 1);
+}
+
+#[test]
+fn complete_window_after_spill_can_resolve_absent_again() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 1,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_400, s));
+    eng.advance_watermark(t(100_000));
+    assert_eq!(eng.store().ring(s).unwrap().len(), 0);
+    eng.ingest(rtx(3, 110_000, s));
+    eng.advance_watermark(t(111_001));
+    let snap = eng.snapshot();
+    assert_eq!(snap.causes.len(), 1);
+    assert_eq!(
+        snap.causes[0].confidence.value(),
+        35,
+        "only the later complete window is absent"
+    );
+    assert_eq!(snap.causes[0].time, t(110_000));
+}
+
+#[test]
+fn late_anchor_querying_gc_evicted_evidence_is_unknown() {
+    let mut eng = offline_engine(Limits::default());
+    let s = session();
+    eng.ingest(ptb(1, 9_600, s));
+    eng.advance_watermark(t(100_000));
+    assert_eq!(eng.store().ring(s).unwrap().len(), 0);
+    eng.ingest(rtx(2, 10_000, s));
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "GC must not turn missing history into absent evidence"
+    );
+}
+
+#[test]
+fn explicit_absent_branch_does_not_fire_after_rejected_witness() {
+    let img = fixtures::rule3_pmtud_if_absent();
+    let mut eng = Engine::new(
+        &img,
+        StaticTopology::new(16),
+        OfflineAuditSink::new(),
+        Limits {
+            max_ringbuffer_events_per_scope: 1,
+            ..Limits::default()
+        },
+        RunMode::Offline,
+    );
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_400, s));
+    eng.advance_watermark(t(11_001));
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "absent() must remain Unknown after a retention gap"
+    );
+}
+
+#[test]
+fn discarded_witness_at_inclusive_window_start_is_unknown() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 1,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(ptb(1, 9_500, s));
+    eng.ingest(rtx(2, 10_000, s)); // PTB exactly at lo is evicted.
+    eng.advance_watermark(t(11_001));
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "lo == discarded time is not complete"
+    );
+}
+
+#[test]
+fn insufficient_count_with_dropped_witness_is_unknown() {
+    let mut img = fixtures::rule3_pmtud();
+    img.rules[0].correlates[0].min_match = 2;
+    let mut eng = Engine::new(
+        &img,
+        StaticTopology::new(16),
+        OfflineAuditSink::new(),
+        Limits {
+            max_ringbuffer_events_per_scope: 2,
+            ..Limits::default()
+        },
+        RunMode::Offline,
+    );
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_200, s));
+    eng.ingest(ptb(3, 10_400, s)); // One of two necessary witnesses is lost.
+    eng.advance_watermark(t(11_001));
+    assert!(
+        eng.snapshot().causes.is_empty(),
+        "a partial count must not prove absence"
+    );
+}
+
+#[test]
+fn forward_anchor_at_watermark_boundary_waits_for_inclusive_witness() {
+    // The same closed-interval query must not resolve absence earlier merely
+    // because its anchor arrived after watermark advancement to the boundary.
+    for delayed_anchor in [0, 1, 2] {
+        let mut eng = offline_engine(Limits::default());
+        let s = session();
+        match delayed_anchor {
+            1 => eng.advance_watermark(t(11_000)),
+            2 => eng.ingest(ptb(99, 11_000, session_b())),
+            _ => {}
+        }
+        eng.ingest(rtx(1, 10_000, s));
+        eng.advance_watermark(t(11_000));
+        assert!(
+            eng.snapshot().causes.is_empty(),
+            "upper == wm is not closed"
+        );
+        assert_eq!(eng.store().pending_len(s), 1);
+        eng.ingest(ptb(2, 11_000, s)); // Inclusive right endpoint.
+        assert!(eng.snapshot().causes.is_empty());
+        if delayed_anchor == 2 {
+            eng.ingest(ptb(100, 11_001, session_b()));
+        } else {
+            eng.advance_watermark(t(11_001));
+        }
+        let snap = eng.snapshot();
+        assert_eq!(snap.causes.len(), 1);
+        assert_eq!(snap.causes[0].confidence.value(), 85);
+        assert_eq!(snap.problems.len(), 1);
+        assert_eq!(eng.store().pending_len(s), 0);
+        assert!(
+            eng.diagnostics()
+                .iter()
+                .all(|d| d.code() != Some("ADGL3002"))
+        );
+    }
+}
+
+#[test]
+fn forward_anchor_at_watermark_boundary_resolves_absent_only_after_boundary() {
+    let mut eng = offline_engine(Limits::default());
+    let s = session();
+    eng.advance_watermark(t(11_000));
+    eng.ingest(rtx(1, 10_000, s));
+    assert!(eng.snapshot().causes.is_empty());
+    assert_eq!(eng.store().pending_len(s), 1);
+    eng.advance_watermark(t(11_001));
+    let snap = eng.snapshot();
+    assert_eq!(snap.causes.len(), 1);
+    assert_eq!(snap.causes[0].confidence.value(), 35);
+    assert!(snap.problems.is_empty());
+}
+
+#[test]
+fn forward_anchor_strictly_before_watermark_still_resolves_immediately() {
+    let mut eng = offline_engine(Limits::default());
+    let s = session();
+    eng.advance_watermark(t(11_001));
+    eng.ingest(rtx(1, 10_000, s));
+    assert_eq!(eng.store().pending_len(s), 0);
+    assert_eq!(eng.snapshot().causes[0].confidence.value(), 35);
+    eng.ingest(ptb(2, 11_000, s));
+    assert_eq!(eng.snapshot().causes[0].confidence.value(), 35);
+    assert!(
+        eng.diagnostics()
+            .iter()
+            .any(|d| d.code() == Some("ADGL3002"))
+    );
+}
+
+#[test]
+fn live_accepted_forward_anchor_at_boundary_waits_for_inclusive_witness() {
+    let mut eng = live_engine(Limits {
+        max_disorder: d(0),
+        allowed_lateness: d(2_000),
+        ..Limits::default()
+    });
+    let s = session();
+    eng.advance_watermark(t(11_000));
+    eng.ingest(rtx(1, 10_000, s));
+    assert!(eng.snapshot().causes.is_empty());
+    assert_eq!(eng.store().pending_len(s), 1);
+    eng.ingest(ptb(2, 11_000, s));
+    eng.advance_watermark(t(11_001));
+    let snap = eng.snapshot();
+    assert_eq!(snap.causes[0].confidence.value(), 85);
+    assert_eq!(snap.problems.len(), 1);
+    assert!(eng.late_side_output().is_empty());
+}
+
+#[test]
+fn finish_drains_saturated_forward_windows_and_is_idempotent() {
+    for anchor_ms in [i64::MAX - 1_000, i64::MAX] {
+        for with_witness in [false, true] {
+            let mut eng = offline_engine(Limits::default());
+            let s = session();
+            eng.ingest(rtx(1, anchor_ms, s));
+            assert!(eng.snapshot().causes.is_empty());
+            assert_eq!(eng.store().pending_len(s), 1);
+            if with_witness {
+                eng.ingest(ptb(2, i64::MAX, s));
+            }
+            eng.finish();
+            assert_eq!(
+                eng.store().pending_len(s),
+                0,
+                "EOF must drain saturated deadlines"
+            );
+            assert_eq!(eng.resumed(), 1);
+            let snap = eng.snapshot();
+            assert_eq!(snap.causes.len(), 1);
+            assert_eq!(
+                snap.causes[0].confidence.value(),
+                if with_witness { 85 } else { 35 }
+            );
+            assert_eq!(snap.problems.len(), usize::from(with_witness));
+            eng.finish();
+            assert_eq!(eng.snapshot(), snap, "EOF is idempotent");
+            assert_eq!(eng.resumed(), 1);
+        }
+    }
+}
+
+#[test]
+fn finish_does_not_turn_incomplete_saturated_window_into_absence() {
+    let mut eng = offline_engine(Limits {
+        max_ringbuffer_events_per_scope: 1,
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, i64::MAX - 1_000, s));
+    eng.ingest(ptb(2, i64::MAX, s)); // Rejected because the anchor is pinned.
+    eng.finish();
+    assert_eq!(eng.store().pending_len(s), 0);
+    let snap = eng.snapshot();
+    assert_eq!(eng.resumed(), 1);
+    assert!(
+        eng.diagnostics()
+            .iter()
+            .all(|d| !matches!(d, EngineDiagnostic::MissingAnchor { .. }))
+    );
+    assert!(
+        snap.causes.is_empty(),
+        "EOF closes time, not missing evidence coverage"
+    );
+    assert!(snap.problems.is_empty());
+    assert!(snap.coverage.iter().any(|row| row.cap == "ring-buffer"));
+}
+
+#[test]
+fn finish_closes_a_forward_anchor_suspended_at_an_ordinary_boundary() {
+    let mut eng = offline_engine(Limits::default());
+    let s = session();
+    eng.advance_watermark(t(11_000));
+    eng.ingest(rtx(1, 10_000, s));
+    assert_eq!(eng.store().pending_len(s), 1);
+    eng.finish();
+    assert_eq!(eng.store().pending_len(s), 0);
+    assert_eq!(eng.snapshot().causes[0].confidence.value(), 35);
+}
+
+#[test]
+fn finish_resumes_before_gc_unpins_and_removes_the_anchor() {
+    let mut eng = offline_engine(Limits {
+        max_lookback: d(1_200),
+        ..Limits::default()
+    });
+    let s = session();
+    eng.ingest(rtx(1, 10_000, s));
+    eng.ingest(ptb(2, 10_400, s));
+    eng.finish(); // Flush 11,401; GC cutoff 10,201 would remove the anchor.
+    assert_eq!(eng.store().watermark(), t(11_401));
+    assert_eq!(eng.resumed(), 1);
+    assert!(
+        eng.diagnostics()
+            .iter()
+            .all(|d| !matches!(d, EngineDiagnostic::MissingAnchor { .. }))
+    );
+    assert!(eng.store().ring(s).unwrap().get(EventId::new(1)).is_none());
+    let snap = eng.snapshot();
+    assert_eq!(snap.causes[0].confidence.value(), 85);
+    assert_eq!(snap.problems[0].evidence_fields["segment_size"], "1500");
+}

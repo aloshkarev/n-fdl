@@ -1,25 +1,24 @@
 //! Evidence JSON extraction and PII redaction (`10-catalog-abi.md` §11, ADR-009).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use airpulse_dsl_catalog::{events, resolve_event};
 use airpulse_dsl_store::{EdgeEndpoint, EventNode, GraphStore, ProblemNode, SubGraph};
-use airpulse_dsl_types::ScopeId;
+use airpulse_dsl_types::{NodeId, ScopeId};
 
 const REDACTED: &str = "<redacted>";
 
-/// Collects event field values referenced by a problem's cause evidence edges.
+/// Original per-problem traversal, kept as a regression oracle for the cache.
+#[cfg(test)]
 #[must_use]
-pub fn collect_problem_evidence(
+fn collect_problem_evidence(
     store: &GraphStore,
     scope: ScopeId,
     problem: &ProblemNode,
     part: &SubGraph,
 ) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let Some(ring) = store.ring(scope) else {
-        return out;
-    };
+    let ring = store.ring(scope);
     for cause_id in &problem.evidence {
         let Some(cause) = part.causes.values().find(|node| node.id == *cause_id) else {
             continue;
@@ -31,13 +30,67 @@ pub fn collect_problem_evidence(
             let EdgeEndpoint::Event(event_id) = edge.src else {
                 continue;
             };
-            let Some(event) = ring.get(event_id) else {
+            let Some(event) = part
+                .evidence_event(event_id)
+                .or_else(|| ring.as_ref().and_then(|ring| ring.get(event_id)))
+            else {
                 continue;
             };
             merge_event_fields(&mut out, event);
         }
     }
     out
+}
+
+/// One partition's evidence fields, rebuilt for each graph snapshot. Never
+/// retain this across snapshots: existing causes can receive more evidence.
+pub(crate) struct SnapshotEvidence {
+    by_cause: HashMap<NodeId, BTreeMap<String, String>>,
+}
+
+impl SnapshotEvidence {
+    pub(crate) fn new(store: &GraphStore, scope: ScopeId, part: &SubGraph) -> Self {
+        let mut by_cause: HashMap<_, _> = part
+            .causes
+            .values()
+            .map(|cause| (cause.id, BTreeMap::new()))
+            .collect();
+        let ring = store.ring(scope);
+        // Keep insertion order, including contradictory/neutral evidence. The
+        // last field value wins exactly as in collect_problem_evidence.
+        for edge in &part.edges {
+            let Some(fields) = by_cause.get_mut(&edge.dst) else {
+                continue;
+            };
+            let EdgeEndpoint::Event(event_id) = edge.src else {
+                continue;
+            };
+            let Some(event) = part
+                .evidence_event(event_id)
+                .or_else(|| ring.as_ref().and_then(|ring| ring.get(event_id)))
+            else {
+                continue;
+            };
+            merge_event_fields(fields, event);
+        }
+        Self { by_cause }
+    }
+
+    pub(crate) fn collect(&self, problem: &ProblemNode) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        // Do not deduplicate or sort cause references: later causes override
+        // earlier ones, including repeated references to the same cause.
+        for cause in &problem.evidence {
+            if let Some(fields) = self.by_cause.get(cause) {
+                out.extend(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone())),
+                );
+            }
+        }
+        out
+    }
 }
 
 fn merge_event_fields(out: &mut BTreeMap<String, String>, event: &EventNode) {
@@ -106,6 +159,147 @@ mod tests {
     use airpulse_dsl_store::{EventNode, EventProvenance};
     use airpulse_dsl_types::{EventId, EventTime, EventType, ScopeId};
     use std::collections::BTreeMap;
+
+    fn evidence_fixture() -> (
+        airpulse_dsl_store::GraphStore,
+        airpulse_dsl_store::SubGraph,
+        ScopeId,
+    ) {
+        use airpulse_dsl_store::{
+            EdgeEndpoint, EvidenceEdge, EvidenceEdgeKind, GraphStore, Limits, SubGraph,
+        };
+        use airpulse_dsl_types::{CauseKind, NodeId};
+        let scope = ScopeId::access_point(1);
+        let store = GraphStore::new(Limits::default());
+        let mut part = SubGraph::new();
+        for id in [10, 20] {
+            part.upsert_cause(
+                CauseKind::new(format!("cause{id}")),
+                scope,
+                EventTime::from_millis(0),
+                NodeId::new(id),
+                &[],
+            );
+        }
+        // Deliberately non-sorted IDs: precedence is insertion order, not ID order.
+        for (event, cause, retained, value) in
+            [(9, 10, true, 90), (2, 10, false, 20), (7, 20, true, 70)]
+        {
+            let node = evidence_event(event, scope, value);
+            if retained {
+                part.retain_evidence_event(&node);
+            } else {
+                let _ = store.push_event(node);
+            }
+            part.edges.push(EvidenceEdge {
+                kind: EvidenceEdgeKind::Supports,
+                src: EdgeEndpoint::Event(EventId::new(event)),
+                dst: NodeId::new(cause),
+            });
+        }
+        // A ring copy must never override the retained witness with the same ID.
+        let _ = store.push_event(evidence_event(7, scope, 999));
+        for (src, dst) in [
+            (EdgeEndpoint::Event(EventId::new(404)), 10),
+            (EdgeEndpoint::Node(NodeId::new(7)), 10),
+            (EdgeEndpoint::Event(EventId::new(7)), 404),
+        ] {
+            part.edges.push(EvidenceEdge {
+                kind: EvidenceEdgeKind::Explains,
+                src,
+                dst: NodeId::new(dst),
+            });
+        }
+        (store, part, scope)
+    }
+
+    fn evidence_event(id: u64, scope: ScopeId, value: i64) -> EventNode {
+        let idx = resolve_metric_path(
+            EventOrBindingType::Event(&EventType::new("tcp.retransmission_burst")),
+            "dst_ip",
+        )
+        .expect("dst_ip")
+        .0;
+        EventNode::new(
+            EventId::new(id),
+            EventType::new("tcp.retransmission_burst"),
+            EventTime::from_millis(id as i64),
+            scope,
+            vec![(idx, value)],
+            EventProvenance::default(),
+        )
+    }
+
+    fn evidence_problem(scope: ScopeId, ids: &[u64]) -> airpulse_dsl_store::ProblemNode {
+        use airpulse_dsl_types::{NodeId, ProblemKind, SarifId, Severity};
+        airpulse_dsl_store::ProblemNode {
+            id: NodeId::new(100),
+            kind: ProblemKind::new("test"),
+            target: scope,
+            time: EventTime::from_millis(10),
+            severity: Severity::Medium,
+            evidence: ids.iter().copied().map(NodeId::new).collect(),
+            sarif_id: SarifId::new("test"),
+            superseded: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_evidence_preserves_edge_and_cause_order_and_missing_refs() {
+        let (store, part, scope) = evidence_fixture();
+        let cached = super::SnapshotEvidence::new(&store, scope, &part);
+        for (ids, expected) in [
+            (vec![10], Some("20")),
+            (vec![20], Some("70")),
+            (vec![10, 20], Some("70")),
+            (vec![20, 10], Some("20")),
+            (vec![10, 20, 10], Some("20")),
+            (vec![404, 10, 404], Some("20")),
+            (vec![404], None),
+            (vec![], None),
+        ] {
+            let p = evidence_problem(scope, &ids);
+            // Duplicate historical problems must produce identical field maps.
+            for _ in 0..3 {
+                let fields = super::collect_problem_evidence(&store, scope, &p, &part);
+                assert_eq!(
+                    fields.get("dst_ip").map(String::as_str),
+                    expected,
+                    "{ids:?}"
+                );
+                assert_eq!(fields.len(), usize::from(expected.is_some()));
+                assert_eq!(cached.collect(&p), fields);
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_evidence_refreshes_after_new_edges_and_redacts_after_merge() {
+        use airpulse_dsl_store::{EdgeEndpoint, EvidenceEdge, EvidenceEdgeKind};
+        use airpulse_dsl_types::NodeId;
+        let (store, mut part, scope) = evidence_fixture();
+        let p = evidence_problem(scope, &[10]);
+        let before = super::SnapshotEvidence::new(&store, scope, &part).collect(&p);
+        assert_eq!(before["dst_ip"], "20");
+        part.retain_evidence_event(&evidence_event(50, scope, 500));
+        part.edges.push(EvidenceEdge {
+            kind: EvidenceEdgeKind::Contradicts,
+            src: EdgeEndpoint::Event(EventId::new(50)),
+            dst: NodeId::new(10),
+        });
+        let after = super::SnapshotEvidence::new(&store, scope, &part).collect(&p);
+        assert_eq!(
+            after,
+            super::collect_problem_evidence(&store, scope, &p, &part)
+        );
+        assert_eq!(after["dst_ip"], "500");
+        assert_eq!(before["dst_ip"], "20");
+        assert_eq!(
+            redact_evidence_field_map(&after, true)["dst_ip"],
+            "<redacted>"
+        );
+        assert_eq!(redact_evidence_field_map(&after, false), after);
+    }
 
     #[test]
     fn redacts_catalog_pii_fields_in_strict_mode() {

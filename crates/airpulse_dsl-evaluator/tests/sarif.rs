@@ -217,3 +217,151 @@ fn pii_dst_ip_in_sarif_evidence_respects_strict_privacy() {
     assert!(strict_sarif.contains("\"dst_ip\":\"<redacted>\""));
     assert!(!strict_sarif.contains("\"dst_ip\":\"167772161\""));
 }
+
+#[test]
+fn evidence_survives_ring_retention_and_remains_privacy_redacted() {
+    use airpulse_dsl_catalog::{EventOrBindingType, resolve_metric_path};
+
+    let img = fixtures::rule3_pmtud();
+    let s = session_scope();
+    let dst_idx = resolve_metric_path(
+        EventOrBindingType::Event(&EventType::new("tcp.retransmission_burst")),
+        "dst_ip",
+    )
+    .expect("dst_ip")
+    .0;
+    let mut eng = offline_engine(
+        &img,
+        StaticTopology::new(Limits::default().max_topology_hops),
+    )
+    .with_strict_privacy(true);
+    eng.ingest(evt(
+        1,
+        "tcp.retransmission_burst",
+        10_000,
+        s,
+        vec![(fixtures::F_SEGMENT_SIZE, 1500), (dst_idx, 0x0a00_0001)],
+    ));
+    eng.ingest(evt(2, "icmp.ptb", 10_400, s, vec![]));
+    eng.advance_watermark(t(11_001));
+    let before = eng.snapshot();
+    assert_eq!(before.problems.len(), 1);
+    assert_eq!(before.causes[0].confidence.value(), 85);
+    assert_eq!(before.problems[0].evidence_fields["segment_size"], "1500");
+    let sarif_before = eng.sarif();
+
+    eng.advance_watermark(t(100_000));
+    assert_eq!(eng.store().ring(s).expect("ring exists").len(), 0);
+    let after = eng.snapshot();
+    assert_eq!(
+        after, before,
+        "GC must not erase an accepted finding's evidence"
+    );
+    assert_eq!(eng.sarif(), sarif_before);
+    assert!(eng.sarif().contains("\"dst_ip\":\"<redacted>\""));
+    assert!(!eng.sarif().contains("167772161"));
+}
+
+#[test]
+fn only_accepted_inference_witnesses_enter_the_archive() {
+    let img = fixtures::rule3_pmtud();
+    let s = session_scope();
+    let mut eng = offline_engine(&img, StaticTopology::new(16));
+    eng.ingest(rtx(1, 10_000, s, 1500));
+    eng.ingest(evt(2, "icmp.ptb", 10_400, s, vec![]));
+    eng.advance_watermark(t(11_001));
+    // Same dedup window and different field values must not replace evidence.
+    eng.ingest(rtx(3, 10_100, s, 9000));
+    eng.ingest(evt(4, "icmp.echo", 12_000, s, vec![]));
+    eng.advance_watermark(t(100_000));
+    let part = eng.store().partition(s).unwrap();
+    assert!(part.evidence_event(EventId::new(1)).is_some());
+    assert!(part.evidence_event(EventId::new(2)).is_some());
+    assert!(
+        part.evidence_event(EventId::new(3)).is_none(),
+        "dedup rejected this infer"
+    );
+    assert!(
+        part.evidence_event(EventId::new(4)).is_none(),
+        "unrelated input is not evidence"
+    );
+    drop(part);
+    assert_eq!(
+        eng.snapshot().problems[0].evidence_fields["segment_size"],
+        "1500"
+    );
+}
+
+#[test]
+fn cause_capacity_rejection_does_not_archive_witnesses() {
+    let img = fixtures::rule3_pmtud();
+    let s = session_scope();
+    let mut eng = Engine::new(
+        &img,
+        StaticTopology::new(16),
+        OfflineAuditSink::new(),
+        Limits {
+            max_causes_per_scope: 0,
+            ..Limits::default()
+        },
+        RunMode::Offline,
+    );
+    eng.ingest(rtx(1, 10_000, s, 1500));
+    eng.ingest(evt(2, "icmp.ptb", 10_400, s, vec![]));
+    eng.finish();
+    assert!(eng.snapshot().causes.is_empty());
+    let part = eng.store().partition(s).unwrap();
+    assert!(part.evidence_event(EventId::new(1)).is_none());
+    assert!(part.evidence_event(EventId::new(2)).is_none());
+}
+
+#[test]
+fn graph_snapshot_rebuilds_evidence_for_duplicate_historical_problems() {
+    use airpulse_dsl_store::{EdgeEndpoint, EvidenceEdge, EvidenceEdgeKind};
+    let img = fixtures::rule3_pmtud();
+    let scope = session_scope();
+    let mut eng = offline_engine(
+        &img,
+        StaticTopology::new(Limits::default().max_topology_hops),
+    );
+    eng.ingest(rtx(1, 10_000, scope, 1500));
+    eng.ingest(evt(2, "icmp.ptb", 10_400, scope, vec![]));
+    eng.advance_watermark(t(11_001));
+    {
+        let mut part = eng.store().partition_mut(scope);
+        let problem = part.problems()[0].clone();
+        part.push_problem(problem);
+    }
+    let before = eng.snapshot();
+    assert_eq!(before.problems.len(), 2);
+    assert!(
+        before
+            .problems
+            .iter()
+            .all(|p| p.evidence_fields["segment_size"] == "1500")
+    );
+    {
+        let mut part = eng.store().partition_mut(scope);
+        let cause = part.problems()[0].evidence[0];
+        part.retain_evidence_event(&rtx(50, 11_002, scope, 1200));
+        part.edges.push(EvidenceEdge {
+            kind: EvidenceEdgeKind::Supports,
+            src: EdgeEndpoint::Event(EventId::new(50)),
+            dst: cause,
+        });
+    }
+    let after = eng.snapshot();
+    assert_eq!(after.problems.len(), 2);
+    assert!(
+        after
+            .problems
+            .iter()
+            .all(|p| p.evidence_fields["segment_size"] == "1200")
+    );
+    assert!(
+        before
+            .problems
+            .iter()
+            .all(|p| p.evidence_fields["segment_size"] == "1500")
+    );
+}

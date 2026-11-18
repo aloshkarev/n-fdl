@@ -24,6 +24,10 @@ pub struct RingBuffer {
     buf: VecDeque<EventNode>,
     scope: ScopeId,
     capacity: usize,
+    /// Highest discarded event time. One monotone frontier is deliberately
+    /// conservative: a query starting at/before it cannot prove absence.
+    /// Unlike a list of holes this stays O(1) over arbitrarily long streams.
+    incomplete_through: Option<EventTime>,
 }
 
 impl RingBuffer {
@@ -37,6 +41,7 @@ impl RingBuffer {
             buf: VecDeque::new(),
             scope,
             capacity: capacity.max(1),
+            incomplete_through: None,
         }
     }
 
@@ -96,14 +101,12 @@ impl RingBuffer {
             return None;
         }
         let dropped = if let Some(idx) = self.buf.iter().position(|e| !keep.contains(&e.id)) {
-            let id = self
-                .buf
-                .remove(idx)
-                .expect("position is inside the ring")
-                .id;
+            let dropped = self.buf.remove(idx).expect("position is inside the ring");
+            self.note_discarded(dropped.time);
             self.insert_sorted(event);
-            id
+            dropped.id
         } else {
+            self.note_discarded(event.time);
             event.id
         };
         Some(StoreDiagnostic::RingBufferSpill {
@@ -111,6 +114,21 @@ impl RingBuffer {
             dropped,
             capacity: self.capacity,
         })
+    }
+
+    fn note_discarded(&mut self, time: EventTime) {
+        self.incomplete_through = Some(self.incomplete_through.map_or(time, |old| old.max(time)));
+    }
+
+    /// Whether no ingested event at/after `start` has been discarded by this
+    /// ring (capacity spill, rejected insertion, or retention GC).
+    ///
+    /// A false result makes a missing correlate `Unknown`, never `Absent`.
+    /// A retained matching witness can still prove presence. This describes
+    /// local retention only; it does not claim completeness of the capture.
+    #[must_use]
+    pub fn is_complete_since(&self, start: EventTime) -> bool {
+        self.incomplete_through.is_none_or(|last| start > last)
     }
 
     /// First index whose time exceeds the new event's time: equal-time
@@ -174,6 +192,26 @@ impl RingBuffer {
     ) -> usize {
         let cutoff = watermark.sub(max_lookback);
         let before = self.buf.len();
+        if keep.is_empty() {
+            // With no pending anchors, sorted time order makes every expired
+            // event a prefix. Inspect only that prefix, not the live horizon.
+            // Strict cutoff and the monotone discard frontier stay identical
+            // to the general retained-anchor path below.
+            while self.buf.front().is_some_and(|event| event.time < cutoff) {
+                let event = self.buf.pop_front().expect("front was present");
+                self.note_discarded(event.time);
+            }
+            return before - self.buf.len();
+        }
+        if let Some(last) = self
+            .buf
+            .iter()
+            .filter(|event| event.time < cutoff && !keep.contains(&event.id))
+            .map(|event| event.time)
+            .max()
+        {
+            self.note_discarded(last);
+        }
         self.buf
             .retain(|event| event.time >= cutoff || keep.contains(&event.id));
         before - self.buf.len()

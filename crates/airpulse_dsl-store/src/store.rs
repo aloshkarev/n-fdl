@@ -148,6 +148,20 @@ impl GraphStore {
         expired
     }
 
+    /// Removes every pending match for end-of-stream evaluation. EOF closes
+    /// even a saturated deadline that no representable watermark can exceed.
+    /// Keep the same global ordering as `pop_expired`; callers must resume
+    /// these matches before GC can remove their now-unpinned anchors.
+    #[must_use = "drained matches must be resumed before final GC"]
+    pub fn drain_pending(&self) -> Vec<PendingMatch> {
+        let mut pending = Vec::new();
+        for mut entry in self.pending.iter_mut() {
+            pending.extend(entry.value_mut().drain_all());
+        }
+        pending.sort();
+        pending
+    }
+
     /// Watermark GC over every ring (`07` §4): evicts events strictly older
     /// than `watermark - max_lookback`. Returns the total evicted count.
     ///

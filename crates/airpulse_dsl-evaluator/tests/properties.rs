@@ -183,13 +183,14 @@ fn flat_memory_gc_bounds_ring_and_drains_pending() {
     // (no capacity spills), leaves no pending after finish, and never
     // resumes against an evicted anchor (no dangling — MAX_LOOKBACK
     // invariant, 08 §6).
-    let capacity = 64_usize;
+    let capacity = 96_usize;
     let limits = Limits {
         max_ringbuffer_events_per_scope: capacity,
-        // max_lookback (1200) > max forward window (1000) — 05 §3.1; at
-        // 20ms spacing GC retains ≤ 60 events < capacity, so the ring is
-        // bounded by GC, not by spill.
-        max_lookback: d(1_200),
+        // Complete absence requires the whole backward+forward window at
+        // resume, not only the pending anchor: 500 + 1000 + 20ms tick.
+        // At 20ms spacing a 1600ms inclusive horizon retains 81 events
+        // (82 before GC), below capacity, so no spill is needed.
+        max_lookback: d(1_600),
         ..Limits::default()
     };
     let img = fixtures::rule3_pmtud();
@@ -244,7 +245,7 @@ fn flat_memory_gc_bounds_ring_and_drains_pending() {
     }
 
     // All absent-branch infers landed (dedup allows one per 1s window; the
-    // stream spans 12.8s → confidence saturates at 100 well before the end).
+    // stream spans 19.2s → confidence saturates at 100 well before the end).
     let snap = eng.snapshot();
     assert_eq!(snap.causes.len(), 1);
     assert_eq!(snap.causes[0].confidence.value(), 100);

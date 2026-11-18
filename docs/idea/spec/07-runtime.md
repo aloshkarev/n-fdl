@@ -30,7 +30,7 @@ FFI-плагинов в v1, catalog — встроенный).
 'pcap   lifetime исходного capture / live stream
 'img    lifetime ProgramImage (static после load)
 Sub     owned per-partition (GraphStore владеет)
-EventNode  stored в RingBuffer (owned, evictable)
+EventNode  stored в RingBuffer (owned, evictable); accepted evidence копируется в Sub
 Cause/Problem/Ambiguity  owned Sub, stable NodeId
 &EventNode  borrowed в hot-path (zero-copy из RingBuffer)
 ```
@@ -55,6 +55,7 @@ pub struct SubGraph {
     problems: Vec<ProblemNode>,                 // append-only (C7)
     ambiguities: HashMap<((CauseKind,CauseKind), ScopeId), AmbiguityNode>,
     edges: Vec<EvidenceEdge>,
+    evidence_events: HashMap<EventId, EventNode>, // accepted witnesses, graph lifetime
     seen_provenance: HashSet<ProvKey>,          // dedup (03 §3.3)
     emitted_problems: HashSet<(RuleId, ProblemKind, ScopeId, i64)>,  // cooldown (F3)
 }
@@ -63,6 +64,7 @@ pub struct RingBuffer {
     buf: VecDeque<EventNode>,                   // sorted by time
     scope: ScopeId,
     capacity: usize,                            // max_ringbuffer_events_per_scope (ADR-011)
+    incomplete_through: Option<EventTime>,      // conservative retention coverage frontier
 }
 ```
 
@@ -84,9 +86,13 @@ fn gc(ring: &mut RingBuffer, watermark: i64, max_lookback: i64) {
 }
 ```
 
-GC запускается после `advance_watermark` (§5). Memory strictly bounded:
+GC запускается после `advance_watermark` (§5). Память query-ring ограничена:
 `|ring| ≤ capacity` (spill: drop oldest + diagnostic `ADGL3005 RingBufferSpill`,
-ADR-011). На infinite loop-PCAP heap остаётся плоским (12 §property).
+ADR-011). Отброшенные времена повышают `incomplete_through`: недостаток
+кандидатов в неполном окне даёт `Unknown` (08 §5). Архив evidence принятого
+infer, problems, edges и provenance живут с append-only графом и растут
+с числом принятых выводов; ограничение ring не распространяется на весь heap
+(08 §9).
 
 ## 5. Engine pipeline
 
@@ -98,8 +104,9 @@ fn ingest(evt: EventNode, store: &GraphStore, img: &ProgramImage, topo: &dyn Top
         // 2. Anchor match (03 §3.1) — для каждого evidence-rule в sg
         for rule in img.rules_for(evt.type, sg, Evidence) {
             if predicate_holds(rule.anchor, evt) {
-                let upper = evt.time + max_forward(rule.correlates);
-                if upper > store.watermark { suspend(rule, evt, upper, sg); }   // forward-window not closed (wm < upper) ⇒ suspend; backward-only (upper == wm) ⇒ immediate (Example 8); resume строго при wm > upper (08 §3.2)
+                let forward = max_forward(rule.correlates);
+                let upper = evt.time + forward;
+                if upper > store.watermark || (forward > 0 && upper == store.watermark) { suspend(rule, evt, upper, sg); } // inclusive forward boundary stays open; backward-only equality stays immediate; strict resume wm > upper (08 §3.2)
                 else { run_correlate_and_body(rule, evt, sg, store, topo, sink); }
             }
         }

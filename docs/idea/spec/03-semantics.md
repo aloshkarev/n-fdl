@@ -62,9 +62,10 @@ ingest Evt of type T into scope SG(Evt):
   для каждого EvidenceRule R с scope == SG(Evt.type) и anchor type == T (по порядку объявления):
     Γ = { rtx := Evt }
     если ⟦p⟧(Γ) == true:
-      upper = max over correlate blocks of (Evt.time + correlate.forward_bound)   (08 §2)
-      если upper > WM:   Suspended -> WQ.push(PendingMatch{R, Evt, upper})   // есть незакрытый forward-окно (wm < upper); resume строго при wm > upper (08 §3.2)
-      иначе (wm >= upper): немедленное исполнение §3.2–3.4    // backward-only (upper == wm) ⇒ immediate (Example 8); late anchor (wm > upper) ⇒ immediate
+      forward = max_correlate_forward_window; upper = Evt.time + forward   (08 §2)
+      если upper > WM или (forward > 0 и upper == WM): Suspended -> WQ.push(PendingMatch{R, Evt, upper})
+      иначе: немедленное исполнение §3.2–3.4    // backward-only equality ⇒ immediate; strictly closed late window ⇒ immediate
+      // forward-окно включает правую границу: resume строго при WM > upper (08 §3.2), либо EOF (08 §3.4)
 ```
 
 Anchor срабатывает **раз на matching event per rule**. Повторное срабатывание

@@ -706,3 +706,156 @@ fn problems_are_append_only_and_supersede_sets_flag() {
     // Idempotent: already-superseded nodes are not re-marked.
     assert_eq!(sg.supersede_problems(&kind, scope()), 0);
 }
+
+#[test]
+fn ring_gc_empty_keep_preserves_equal_cutoff_and_tie_order() {
+    // Catches an inclusive-cutoff eviction, sorting regression, or frontier
+    // advancement beyond the last event actually discarded.
+    let mut ring = RingBuffer::new(scope(), 8);
+    for (id, time) in [(1, 300), (2, 100), (3, 200), (4, 200)] {
+        assert!(ring.push(evt(id, time, scope())).is_none());
+    }
+    let keep = std::collections::HashSet::new();
+    assert_eq!(ring.gc_keeping(t(250), d(50), &keep), 1);
+    assert_eq!(
+        ring.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![EventId::new(3), EventId::new(4), EventId::new(1)]
+    );
+    assert!(!ring.is_complete_since(t(100)));
+    assert!(ring.is_complete_since(t(101)));
+    assert_eq!(ring.gc_keeping(t(250), d(50), &keep), 0);
+    assert!(ring.is_complete_since(t(101)));
+}
+
+#[test]
+fn ring_gc_empty_keep_handles_empty_all_expired_and_monotone_frontier() {
+    // Catches false completeness after the ring is drained, false gaps for
+    // an empty GC, and lowering the frontier when a late event is discarded.
+    let mut ring = RingBuffer::new(scope(), 8);
+    assert_eq!(ring.gc(t(100), d(0)), 0);
+    assert!(ring.is_complete_since(t(i64::MIN)));
+    for (id, time) in [(1, 10), (2, 20), (3, 30)] {
+        assert!(ring.push(evt(id, time, scope())).is_none());
+    }
+    assert_eq!(ring.gc(t(31), d(0)), 3);
+    assert!(ring.is_empty());
+    assert!(!ring.is_complete_since(t(30)));
+    assert!(ring.is_complete_since(t(31)));
+    assert!(ring.push(evt(4, 5, scope())).is_none());
+    assert_eq!(ring.gc(t(6), d(0)), 1);
+    assert!(!ring.is_complete_since(t(30)));
+    assert!(ring.is_complete_since(t(31)));
+}
+
+#[test]
+fn ring_gc_pinned_prefix_stays_until_keep_set_is_empty() {
+    // Catches the tempting but incorrect pop-front-only implementation when
+    // a pinned old anchor precedes another expired, unpinned event.
+    let mut ring = RingBuffer::new(scope(), 8);
+    for (id, time) in [(1, 10), (2, 20), (3, 30)] {
+        assert!(ring.push(evt(id, time, scope())).is_none());
+    }
+    let keep = [EventId::new(1)].into_iter().collect();
+    assert_eq!(ring.gc_keeping(t(30), d(0), &keep), 1);
+    assert_eq!(
+        ring.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![EventId::new(1), EventId::new(3)]
+    );
+    assert!(!ring.is_complete_since(t(20)));
+    assert!(ring.is_complete_since(t(21)));
+    assert_eq!(ring.gc(t(31), d(0)), 2);
+    assert!(!ring.is_complete_since(t(30)));
+    assert!(ring.is_complete_since(t(31)));
+}
+
+#[test]
+fn ring_gc_matches_reference_for_ordered_late_duplicate_and_pinned_events() {
+    // The simple Vec oracle retains the old predicate semantics, independent
+    // of the optimized deque traversal. Literal tests above pin boundaries.
+    for seed in 0..96_u64 {
+        let mut ring = RingBuffer::new(scope(), 64);
+        let mut model = Vec::new();
+        for id in 0..32_u64 {
+            let time = ((id * 37 + seed * 19) % 51) as i64 - 25;
+            assert!(ring.push(evt(id, time, scope())).is_none());
+            model.push((EventId::new(id), time));
+        }
+        model.sort_by_key(|(_, time)| *time);
+        let mut frontier: Option<i64> = None;
+        for cutoff in [-30, -10, 0, 10, 30, 100] {
+            let keep: std::collections::HashSet<_> = if seed % 2 == 0 {
+                std::collections::HashSet::new()
+            } else {
+                [EventId::new(seed % 32), EventId::new((seed + 7) % 32)]
+                    .into_iter()
+                    .collect()
+            };
+            let before = model.len();
+            let discarded: Vec<_> = model
+                .iter()
+                .filter(|(id, time)| *time < cutoff && !keep.contains(id))
+                .map(|(_, time)| *time)
+                .collect();
+            if let Some(last) = discarded.iter().max() {
+                frontier = Some(frontier.map_or(*last, |old| old.max(*last)));
+            }
+            model.retain(|(id, time)| *time >= cutoff || keep.contains(id));
+            assert_eq!(
+                ring.gc_keeping(t(cutoff), d(0), &keep),
+                before - model.len()
+            );
+            assert_eq!(
+                ring.iter()
+                    .map(|e| (e.id, e.time.millis()))
+                    .collect::<Vec<_>>(),
+                model
+            );
+            for probe in -31..=101 {
+                assert_eq!(
+                    ring.is_complete_since(t(probe)),
+                    frontier.is_none_or(|last| probe > last)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eof_drain_orders_all_scopes_and_saturated_deadlines_once() {
+    let store = GraphStore::new(Limits::default());
+    let a = ScopeId::vlan(100);
+    let b = ScopeId::vlan(200);
+    for (id, deadline, scope, rule) in [
+        (1, i64::MAX, a, "z"),
+        (5, i64::MAX, a, "a"),
+        (4, 20, a, "a"),
+        (2, 10, b, "a"),
+        (6, 30, b, "a"),
+        (3, i64::MAX, a, "a"),
+    ] {
+        assert!(
+            store
+                .suspend(PendingMatch {
+                    rule: RuleId::new(rule),
+                    anchor_event: EventId::new(id),
+                    upper_bound: t(deadline),
+                    scope,
+                })
+                .is_none()
+        );
+    }
+    let drained = store.drain_pending();
+    assert_eq!(
+        drained.iter().map(|p| p.anchor_event).collect::<Vec<_>>(),
+        [2, 4, 6, 3, 5, 1].map(EventId::new),
+        "EOF uses deadline, scope, rule, event ordering, not shard/insertion order"
+    );
+    assert_eq!(store.pending_len(a), 0);
+    assert_eq!(store.pending_len(b), 0);
+    assert!(store.drain_pending().is_empty());
+    assert_eq!(
+        store.watermark(),
+        t(i64::MIN),
+        "draining does not advance time"
+    );
+}

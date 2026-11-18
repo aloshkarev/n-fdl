@@ -67,13 +67,15 @@ Offline: idle-source не применим (capture конечен, нет wall-
 upper = anchor.time + max_correlate_forward_window
 ```
 
-Если `upper > wm` (есть незакрытый forward-окно) → `PendingMatch{ rule,
-anchor_event, upper, scope }` → `WaitQueue[scope]` (BinaryHeap min по `upper`).
-Иначе (`wm >= upper`, включая backward-only `upper == wm` — Example 8) —
-немедленное исполнение. Resume (§3.2) — строго при `wm > upper_bound`; это
-согласовано: suspended-pending всегда имеет `upper > wm_at_suspend`, поэтому
-resume-условие `wm > upper` корректно его закрывает (никакой pending не suspended
-при `upper == wm` ⇒ границы `wm == upper` для suspended не возникает).
+Если `upper > wm` либо `forward > 0 && upper == wm` →
+`PendingMatch{ rule, anchor_event, upper, scope }` → `WaitQueue[scope]`.
+Forward-окно включает правую границу: оно закрыто только при `wm > upper`,
+в том числе если late anchor впервые пришёл при `wm == upper`. Pending,
+созданный раньше, также остаётся в очереди при достижении watermark границы.
+Backward-only `forward == 0 && upper == wm` (Example 8) и полностью закрытое
+late-окно `upper < wm` исполняются немедленно. Условие `upper > wm` сохраняется
+и для backward-only live anchor, когда watermark отстаёт от его времени.
+EOF (§3.4) отдельно закрывает все оставшиеся временные окна.
 
 ### 3.2 Resume
 
@@ -106,13 +108,17 @@ absent-branch не разрешится (strict resume §3.2 требует `wm 
 
 ```
 on end_of_stream:
-  wm := +∞ (sentinel)        // либо last_event_time + max_forward_window + 1
-  run resume-loop §3.2       // pop'ит все remaining pending (upper_bound < +∞)
-  gc final                  // evict всё
+  wm := max(wm, saturating(last_event_time + max_forward_window + 1))
+  pending := drain_all_scopes_sorted()  // включая upper_bound == i64::MAX
+  resume pending before GC             // сохраняет anchors и witnesses до вычисления
+  gc final                             // обычная retention-политика
 ```
 
 Это корректно: после конца capture новых событий не прибудет, поэтому
-absent-утверждения валидны (окно закрыто фактом конца потока, не watermark).
+временные окна закрыты фактом EOF даже при насыщении `i64::MAX`. Drain использует
+тот же глобальный порядок PendingMatch, что и обычный resume; повторный finish
+ничего не делает. Закрытие времени не восстанавливает потерянную историю:
+absent допустим только при полном сохранённом окне; иначе результат Unknown.
 Late-event policy (§4) после flush — N/A (capture закрыт). Live-режим flush'ит
 аналогично на shutdown. Без этого flush'а golden-тест PMTUD-absent (retrans без
 PTB, PCAP заканчивается до `rtx.time + 1s`) никогда не триггерил бы
@@ -150,12 +156,23 @@ Late-event policy — explicit, не silent drop. Audit-side-output исполь
    time > upper, либо end-of-stream flush §3.4; в live — wall-clock + W).
 5. Resume: scan RingBuffer[icmp.ptb] в окне.
    - found → present(ptb) = true → infer +85.
-   - not found → absent(ptb) = true → infer +35 + action request_observation.
+   - not found, локальное окно полностью сохранено → absent(ptb) = true → infer +35 + action request_observation.
+   - not found, история окна потеряна из-за spill/reject/GC → Unknown; absent-ветка не исполняется.
    - topology Unknown → Unknown → action request_topology (C10).
 ```
 
 Без race conditions: решение принимается строго после `wm > upper`.
 Детерминизм сохранён (03 §6).
+
+RingBuffer хранит монотонную границу `incomplete_through`: максимальное время
+события, отброшенного при capacity spill, отклонённой вставке или GC. Если
+начало запроса `lo <= incomplete_through`, недостаток найденных кандидатов
+даёт `Unknown`, а не `Absent`. Достаточное число сохранённых положительных
+свидетелей по-прежнему даёт `Present`. При `lo > incomplete_through` окно
+снова может доказать отсутствие. Эта консервативная граница занимает O(1)
+памяти на scope; она проверяет сохранность локальной истории, а не полноту
+исходного capture. В частности, она может вернуть `Unknown` и для более
+раннего непересекающегося окна вместо хранения неограниченного списка дыр.
 
 ## 6. GC-инвариант (D3)
 
@@ -195,3 +212,23 @@ PendingMatch для ev активен пока: wm < ev.time + max_forward
 6. GC-инвариант: `MAX_LOOKBACK > max(back, forward)` ⇒ anchor живёт до resume.
 7. Missing Data Paradox разрешается детерминированно (§5); `present`/`absent`/`Unknown`
    трёхзначны (C10).
+
+## 9. Lifetime доказательств принятого вывода
+
+После проверок catalog/scope, cause capacity и provenance dedup каждый
+EventNode из evidence принятого `infer` сохраняется в архиве SubGraph по
+EventId. Архив сохраняет значения полей, typed lists и исходную frame/source
+provenance; повторные ссылки не создают вторую копию. Correlate продолжает
+использовать только RingBuffer, а экспорт прямого event→cause→problem
+свидетельства читает архив. Поэтому истечение query-retention не меняет
+уже доступные поля доказательства и не отменяет strict-privacy redaction.
+
+Архив живёт столько же, сколько append-only граф. Его память пропорциональна
+числу различных свидетелей принятых infer, не размеру короткого ring window.
+Гарантия bounded ring не является гарантией bounded полного графа.
+
+Проверка:
+
+```bash
+cargo test -p airpulse_dsl-evaluator --test sarif --test late_events --test properties
+```

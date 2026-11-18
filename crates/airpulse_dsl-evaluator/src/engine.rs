@@ -51,7 +51,7 @@ use crate::diag::EngineDiagnostic;
 
 /// Same retained-row cap as `ndsl-diag`'s `MAX_DIAGNOSTICS`.
 const MAX_RETAINED_ROWS: usize = 256;
-use crate::evidence::collect_problem_evidence;
+use crate::evidence::SnapshotEvidence;
 use crate::extract::{CauseView, ProblemView, Snapshot};
 use crate::interner::ScopeInterner;
 use crate::predicate::{PredCtx, eval_predicate};
@@ -278,11 +278,15 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
                     published_id: published_cause_id(kind.as_str(), scope, *target),
                 });
             }
+            if part.problems().is_empty() {
+                continue;
+            }
             let cause_kinds_by_node: HashMap<_, _> = part
                 .causes
                 .values()
                 .map(|node| (node.id, node.kind.clone()))
                 .collect();
+            let evidence = SnapshotEvidence::new(&self.store, scope, &part);
             for p in part.problems() {
                 let mut cause_kinds = Vec::new();
                 for node in &p.evidence {
@@ -293,7 +297,7 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
                         cause_kinds.push(kind.clone());
                     }
                 }
-                let evidence_fields = collect_problem_evidence(&self.store, scope, p, &part);
+                let evidence_fields = evidence.collect(p);
                 problems.push(ProblemView {
                     scope,
                     kind: p.kind.clone(),
@@ -527,9 +531,9 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
         self.gc_sweep(wm);
     }
 
-    /// End-of-stream flush (`08` §3.4): pushes the watermark past every
-    /// possible pending `upper_bound` (`last_event_time + max_forward + 1`)
-    /// so absent-branches resolve deterministically, then GCs. Idempotent.
+    /// End-of-stream flush (`08` §3.4): closes all pending windows, even
+    /// when their deadlines saturate at `i64::MAX`. Resume before GC; EOF
+    /// closes time but does not restore missing evidence. Idempotent.
     pub fn finish(&mut self) {
         if self.finished {
             return;
@@ -540,7 +544,10 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
         };
         let one_ms = DurationMs::from_millis(1).unwrap_or_default();
         let flush = last.add(self.image_max_forward).add(one_ms);
-        self.advance_watermark(flush);
+        let wm = self.store.advance_watermark(flush);
+        let pending = self.store.drain_pending();
+        self.resume_matches(pending);
+        self.gc_sweep(wm);
     }
 
     fn gc_sweep(&mut self, wm: EventTime) {
@@ -553,7 +560,12 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
     /// the now-complete window.
     fn resume_expired(&mut self, wm: EventTime) {
         let expired: Vec<PendingMatch> = self.store.pop_expired(wm);
-        for m in expired {
+        self.resume_matches(expired);
+    }
+
+    /// Re-evaluate already-removed pending matches in their deterministic order.
+    fn resume_matches(&mut self, pending: Vec<PendingMatch>) {
+        for m in pending {
             let anchor_event = self
                 .store
                 .ring(m.scope)
@@ -599,9 +611,11 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
                 Some(t) if t.is_true() => {}
                 _ => continue, // False/Unknown/no anchor match (03 §3.1)
             }
-            let upper = event.time.add(rule.max_forward());
-            if upper > wm {
-                // Forward window not closed → suspend (08 §3.1).
+            let forward = rule.max_forward();
+            let upper = event.time.add(forward);
+            if upper > wm || (forward.millis() > 0 && upper == wm) {
+                // Forward windows are inclusive: equality is still open, even
+                // when a late anchor first arrives at the boundary (08 §3.1).
                 self.suspended += 1;
                 let pending = PendingMatch {
                     rule: rule.id.clone(),
@@ -618,7 +632,7 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
                     self.push_diagnostic(EngineDiagnostic::Store(d));
                 }
             } else {
-                // Backward-only (upper == wm) or late anchor → immediate.
+                // Backward-only equality or a strictly closed late window → immediate.
                 self.run_rule(rule, Bound::Event(event.clone()), scope, &mut budget);
             }
         }
@@ -736,9 +750,11 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
             };
 
             let mut candidates: Vec<Bound> = Vec::new();
+            let mut incomplete_window = false;
             match &spec.source {
                 CorrelateSource::Event(event_type) => {
                     if let Some(ring) = self.store.ring(scope) {
+                        incomplete_window = !ring.is_complete_since(lo);
                         for e in ring.scan_range(lo, hi) {
                             let self_match = matches!(anchor, Bound::Event(a) if a.id == e.id);
                             if &e.event_type == event_type && !self_match {
@@ -800,7 +816,9 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
             }
             let mut match_count = 0u8;
             let mut witness: Option<Bound> = None;
-            let mut saw_unknown = false;
+            // No retained match is not proof of absence when the ring lost
+            // history in this window. A sufficient positive witness still wins.
+            let mut saw_unknown = incomplete_window;
             for cand in candidates {
                 match self.eval_topo(spec, func, rule, &bindings, &cand) {
                     T3::True => {
@@ -1180,6 +1198,16 @@ impl<'img, T: TopologyProvider, S: ActionSink> Engine<'img, T, S> {
                 time: node.time,
                 confidence: node.confidence,
             };
+            // Bindings own the matched event snapshots. Archive only witnesses
+            // of this accepted (non-deduplicated) infer before the ring can GC.
+            for sym in evidence {
+                let Some(idx) = binding_index_of(rule, sym.as_str()) else {
+                    continue;
+                };
+                if let Some(Binding::Bound(Bound::Event(event))) = bindings.get(idx) {
+                    part.retain_evidence_event(event);
+                }
+            }
             for src in endpoints {
                 part.edges.push(EvidenceEdge {
                     kind: edge_kind,
